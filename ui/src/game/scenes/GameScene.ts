@@ -2,20 +2,33 @@ import { Scene } from 'phaser';
 import { EventBus } from '../EventBus';
 import { colyseusClient } from '../../services/ColyseusClient';
 import { Room } from 'colyseus.js';
-import { Player } from "../../types/SchemaTypes";
+import { Player } from '../../types/SchemaTypes';
+import { authService } from '../../services/AuthService';
+import type { RoomType, VipRoomConfig } from '../../types/Game.types';
 
 interface GameSceneData {
     playerName: string;
     skinId: number;
+    roomType?: RoomType;
+    vipTicketId?: string;
+    vipTicketCode?: string;
+    vipConfig?: VipRoomConfig;
+    vipCredit?: number;
+    isAuthenticated?: boolean;
 }
 
 export class GameScene extends Scene {
     // Game state
-    private room: Room;
+    private room: Room | null = null;
     private playerId: string;
     private playerName: string;
     private skinId: number;
     private gameState: any;
+    private roomType: RoomType = 'free';
+    private vipTicketId?: string;
+    private vipTicketCode?: string;
+    private vipCredit: number = 0;
+    private vipConfig?: VipRoomConfig;
     private lastUpdateTime: number = 0;
     
     // Game objects
@@ -32,6 +45,8 @@ export class GameScene extends Scene {
     private leaderboardPanel: Phaser.GameObjects.Container;
     private minimap: Phaser.GameObjects.Graphics;
     private deathOverlay: Phaser.GameObjects.Container;
+    private vipCreditText?: Phaser.GameObjects.Text;
+    private vipInfoText?: Phaser.GameObjects.Text;
     
     // Input
     private pointer: Phaser.Input.Pointer;
@@ -66,11 +81,22 @@ export class GameScene extends Scene {
     
     // Add this property to the class
     private playerRankText: Phaser.GameObjects.Text;
+
+    // Quit state
+    private isQuitting: boolean = false;
     
     // Add these properties to the class
-    private segmentSpacing: number = 12; // Reduced from 20 to 12 for closer segments
-    private playerSegmentHistories: Map<string, Array<{x: number, y: number}>> = new Map(); // Store histories for all players
-    private historySize: number = 500; // Maximum history size
+    private segmentSpacing: number = 16; // Center-to-center distance to keep segments touching
+    private playerSegmentHistories: Map<string, Array<{ x: number; y: number }>> = new Map(); // Store histories for all players
+    private historySize: number = 1500; // Maximum history size
+    private readonly baseSnakeSegments: number = 5;
+    private readonly segmentGrowthBaseThreshold: number = 1.5;
+    private readonly segmentGrowthThresholdIncrement: number = 0.3;
+    private readonly baseSnakeRadius: number = 18;
+    private readonly radiusGrowthBaseThreshold: number = 10;
+    private readonly radiusGrowthThresholdIncrement: number = 5;
+    private readonly radiusGrowthPerLevel: number = 0.05;
+    private readonly maxSnakeScale: number = 1.5;
     
     // Add this new property
     private killNotifications: Phaser.GameObjects.Container[] = [];
@@ -82,8 +108,52 @@ export class GameScene extends Scene {
     private lastAngle: number = 0;
     private maxAngleChange: number = 7; // Increased from 10 to 20 degrees per frame
     
+    // 🔥 PERFORMANCE: Throttle food attraction calculation
+    private lastAttractionUpdate: number = 0;
+    private attractionUpdateInterval: number = 33; // Update every 33ms (~30 times per second) - balanced for smooth attraction
+    
     // Add this property to the GameScene class
     private invulnerableUntil: number = 0;
+    private headAttractionAura?: Phaser.GameObjects.Graphics;
+    private headAuraRadius: number = 120;
+    
+    // Render smoothing
+    private playerRenderPositions: Map<string, { x: number; y: number }> = new Map();
+    private readonly headLerpScale: number = 0.35;
+    private readonly headLerpMin: number = 0.18;
+    private readonly headLerpMax: number = 0.6;
+    
+    // Blink effect for snake eyes
+    private blinkTimers: Map<string, number> = new Map(); // Timer for each snake
+    private isBlinking: Map<string, boolean> = new Map(); // Blink state for each snake
+    
+    // Leaderboard cached objects for performance
+    private leaderboardEntries: Map<number, {
+        rankText: Phaser.GameObjects.Text,
+        colorCircle: Phaser.GameObjects.Graphics,
+        nameText: Phaser.GameObjects.Text,
+        scoreText: Phaser.GameObjects.Text,
+        killsText: Phaser.GameObjects.Text,
+        rowBg?: Phaser.GameObjects.Graphics
+    }> = new Map();
+    private leaderboardBackground: Phaser.GameObjects.Graphics;
+    private leaderboardTitle: Phaser.GameObjects.Text;
+    private leaderboardHeaders: {
+        rank: Phaser.GameObjects.Text,
+        name: Phaser.GameObjects.Text,
+        score: Phaser.GameObjects.Text,
+        kills: Phaser.GameObjects.Text
+    };
+
+    // Food color palette
+    private readonly foodColorPalette: number[] = [
+        0x2ecc71, // green
+        0xf1c40f, // yellow
+        0x9b59b6, // purple
+        0xe74c3c, // red
+        0xff8c00  // orange
+    ];
+    private foodTextureKeys: Map<number, string> = new Map();
     
     constructor() {
         super({
@@ -100,6 +170,13 @@ export class GameScene extends Scene {
     init(data: GameSceneData) {
         this.playerName = data.playerName || 'Player';
         this.skinId = data.skinId || 0;
+        this.roomType = data.roomType ?? 'free';
+        this.vipTicketId = data.vipTicketId;
+        this.vipTicketCode = data.vipTicketCode;
+        this.vipConfig = data.vipConfig;
+        this.vipCredit = data.vipCredit ?? 0;
+        this.room = null;
+        this.isQuitting = false;
     }
     
     async create() {
@@ -115,12 +192,17 @@ export class GameScene extends Scene {
         
         // Create background
         this.createBackground();
+        this.ensureFoodTextures();
         
         // Set up input
         this.pointer = this.input.activePointer;
         
         // Set up UI
         this.createUI();
+
+        if (this.roomType === 'vip') {
+            this.updateVipCreditDisplay(this.vipCredit);
+        }
         
         // Set up audio
         this.setupAudio();
@@ -139,15 +221,32 @@ export class GameScene extends Scene {
         
         // Connect to server
         try {
-            this.room = await colyseusClient.joinOrCreate('snake_game', {
+            const roomName = this.roomType === 'vip' ? 'snake_game_vip' : 'snake_game';
+            const joinOptions: Record<string, unknown> = {
                 name: this.playerName,
-                skinId: this.skinId
-            });
+                skinId: this.skinId,
+            };
+
+            if (this.roomType === 'vip') {
+                if (!this.vipTicketId) {
+                    throw new Error('Missing VIP ticket. Please rejoin from the menu.');
+                }
+                joinOptions.ticketId = this.vipTicketId;
+                joinOptions.ticketCode = this.vipTicketCode;
+                const token = authService.getAccessToken();
+                if (token) {
+                    joinOptions.jwt = token;
+                }
+            }
+
+            this.isQuitting = false;
+            const room = await colyseusClient.joinOrCreate(roomName, joinOptions);
+            this.room = room;
             
-            this.playerId = this.room.sessionId;
+            this.playerId = room.sessionId;
             
             // Set up room event handlers
-            this.setupRoomHandlers();
+            this.setupRoomHandlers(room);
             
             // Notify that the scene is ready
             EventBus.emit('current-scene-ready', this);
@@ -155,13 +254,15 @@ export class GameScene extends Scene {
             console.log('Connected to game server!');
         } catch (error) {
             console.error('Failed to connect to game server:', error);
-            this.scene.start('MenuScene');
+            // Emit event to return to React menu
+            EventBus.emit('game-exit');
         }
     }
     
     update(time: number, delta: number) {
         // Skip if not connected yet
-        if (!this.room || !this.gameState) return;
+        const room = this.room;
+        if (!room || !this.gameState || this.isQuitting) return;
         
         // Update FPS counter every 500ms
         if (time - this.fpsUpdateTime > 500) {
@@ -170,7 +271,7 @@ export class GameScene extends Scene {
         }
         
         // Update game objects every frame for smoother animations
-        this.updateSnakes();
+        this.updateSnakes(delta);
         this.updateFoods();
         this.updatePlayerTexts();
         
@@ -180,6 +281,7 @@ export class GameScene extends Scene {
             // Use headPosition instead of segments[0]
             const headPosition = player.headPosition;
             if (!headPosition) return;
+            const renderPosition = this.playerRenderPositions.get(this.playerId);
             
             // Convert screen coordinates to world coordinates
             const worldX = this.cameras.main.scrollX + this.pointer.x;
@@ -219,15 +321,24 @@ export class GameScene extends Scene {
             this.lastAngle = angleDeg;
             
             // Send movement input to server
-            this.room.send('move', { angle: angleDeg });
+            room.send('move', { angle: angleDeg });
             
             // Update boost effect position if boosting
             if (player.boosting) {
-                this.updateBoostEffect(headPosition.x, headPosition.y, angleDeg);
+                const boostX = renderPosition?.x ?? headPosition.x;
+                const boostY = renderPosition?.y ?? headPosition.y;
+                this.updateBoostEffect(boostX, boostY, angleDeg);
             }
             
-            // Apply food attraction logic
+            this.updateHeadAttractionAura(headPosition.x, headPosition.y);
+
+            // 🔥 PERFORMANCE: Throttle food attraction logic - only run every 33ms for balance
+            if (time - this.lastAttractionUpdate > this.attractionUpdateInterval) {
             this.attractFoodInFront(headPosition.x, headPosition.y, angleDeg);
+                this.lastAttractionUpdate = time;
+            }
+        } else if (this.headAttractionAura) {
+            this.headAttractionAura.setVisible(false);
         }
         
         // Update minimap
@@ -261,9 +372,9 @@ export class GameScene extends Scene {
         }
     }
     
-    private setupRoomHandlers() {
+    private setupRoomHandlers(room: Room) {
         // Handle state changes
-        this.room.onStateChange((state) => {
+        room.onStateChange((state) => {
             this.gameState = state;
             
             // Update world size
@@ -285,7 +396,7 @@ export class GameScene extends Scene {
         });
         
         // Handle player died event
-        this.room.onMessage('playerDied', (message) => {
+        room.onMessage('playerDied', (message) => {
             if (message.playerId === this.playerId) {
                 this.handlePlayerDeath();
             }
@@ -295,7 +406,7 @@ export class GameScene extends Scene {
         });
         
         // Handle initial foods message
-        this.room.onMessage('initialFoods', (message) => {
+        room.onMessage('initialFoods', (message) => {
             console.log(`Received ${message.foods.length} initial foods`);
             
             // Clear existing foods
@@ -310,7 +421,7 @@ export class GameScene extends Scene {
         });
         
         // Add handler for food spawned
-        this.room.onMessage("foodSpawned", (message) => {
+        room.onMessage("foodSpawned", (message) => {
             // Create food sprite if it doesn't exist
             if (!this.foods.has(message.id)) {
                 const foodSprite = this.createFoodSprite(message.id, message.position.x, message.position.y, message.value);
@@ -319,7 +430,7 @@ export class GameScene extends Scene {
         });
         
         // Add handler for food consumed
-        this.room.onMessage("foodConsumed", (message) => {
+        room.onMessage("foodConsumed", (message) => {
             // Remove food sprite if it exists
             const foodSprite = this.foods.get(message.id);
             if (foodSprite) {
@@ -334,7 +445,7 @@ export class GameScene extends Scene {
         });
         
         // Add a specific handler for playerKilled events
-        this.room.onMessage('playerKilled', (message) => {
+        room.onMessage('playerKilled', (message) => {
             console.log('Received playerKilled event:', message);
             
             if (message && message.killer && message.killed) {
@@ -345,45 +456,111 @@ export class GameScene extends Scene {
         });
         
         // Add invulnerability when joining
-        this.room.onMessage('welcome', (message) => {
+        room.onMessage('welcome', (message) => {
             // Set invulnerability for 3 seconds
             this.invulnerableUntil = this.time.now + 3000;
             console.log('Player is invulnerable until:', this.invulnerableUntil);
         });
+
+        if (this.roomType === 'vip') {
+            this.setupVipHandlers(room);
+        }
+    }
+
+    private setupVipHandlers(room: Room) {
+        room.onMessage('vip:credit-updated', (message: { playerId: string; credit: number | string }) => {
+            if (message?.playerId === this.playerId) {
+                const credit = this.toNumber(message.credit);
+                this.updateVipCreditDisplay(credit);
+            }
+        });
+
+        room.onMessage('vip:reward', (message) => {
+            this.handleVipReward(message);
+        });
+
+        room.onMessage('vip:error', (message) => {
+            if (message?.message) {
+                this.showVipNotification(message.message, 0xff5555);
+            }
+        });
+
+        room.onMessage('vip:config', (message) => {
+            if (message) {
+                this.vipConfig = this.normalizeVipConfig(message);;
+            }
+        });
     }
     
     private createBackground() {
-        // Create a tiled background
-        const bgTexture = this.textures.get('background');
-        const bgWidth = bgTexture.getSourceImage().width;
-        const bgHeight = bgTexture.getSourceImage().height;
+        // Create solid dark green/teal background
+        const bg = this.add.graphics();
         
-        // Calculate how many tiles we need
-        const tilesX = Math.ceil(this.worldWidth / bgWidth) + 1;
-        const tilesY = Math.ceil(this.worldHeight / bgHeight) + 1;
+        // Fill with dark teal color similar to the reference image
+        bg.fillStyle(0x0d4d4d, 1); // Dark teal base color
+        bg.fillRect(0, 0, this.worldWidth, this.worldHeight);
         
-        // Create the tiles
-        for (let x = 0; x < tilesX; x++) {
-            for (let y = 0; y < tilesY; y++) {
-                this.add.image(
-                    x * bgWidth,
-                    y * bgHeight,
-                    'background'
-                ).setOrigin(0, 0).setAlpha(0.5);
+        // Add darker green overlay for depth
+        bg.fillStyle(0x1a3a3a, 0.3);
+        bg.fillRect(0, 0, this.worldWidth, this.worldHeight);
+        
+        // Create hexagon pattern
+        this.createHexagonPattern();
+    }
+    
+    private createHexagonPattern() {
+        const hexGraphics = this.add.graphics();
+        
+        // Hexagon settings
+        const hexSize = 50; // Size of each hexagon
+        const hexWidth = hexSize * 2;
+        const hexHeight = Math.sqrt(3) * hexSize;
+        const horizontalSpacing = hexWidth * 0.75;
+        const verticalSpacing = hexHeight;
+        
+        // Calculate how many hexagons we need
+        const cols = Math.ceil(this.worldWidth / horizontalSpacing) + 2;
+        const rows = Math.ceil(this.worldHeight / verticalSpacing) + 2;
+        
+        // Draw hexagon pattern
+        hexGraphics.lineStyle(2, 0x0a3333, 0.2); // Dark teal outline with low opacity
+        
+        for (let row = 0; row < rows; row++) {
+            for (let col = 0; col < cols; col++) {
+                const x = col * horizontalSpacing;
+                const y = row * verticalSpacing + (col % 2 === 1 ? verticalSpacing / 2 : 0);
+                
+                // Draw hexagon
+                this.drawHexagon(hexGraphics, x, y, hexSize);
             }
         }
         
-        // Add a grid pattern
-        const grid = this.add.grid(
-            0, 0,
-            this.worldWidth, this.worldHeight,
-            100, 100,
-            0x000000, 0,
-            0xffffff, 0.1
-        ).setOrigin(0, 0);
+        hexGraphics.setDepth(0);
+    }
+    
+    private drawHexagon(graphics: Phaser.GameObjects.Graphics, x: number, y: number, size: number) {
+        const angle = Math.PI / 3; // 60 degrees
+        
+        graphics.beginPath();
+        
+        for (let i = 0; i < 6; i++) {
+            const xPos = x + size * Math.cos(angle * i);
+            const yPos = y + size * Math.sin(angle * i);
+            
+            if (i === 0) {
+                graphics.moveTo(xPos, yPos);
+            } else {
+                graphics.lineTo(xPos, yPos);
+            }
+        }
+        
+        graphics.closePath();
+        graphics.strokePath();
     }
     
     private createUI() {
+        const width = this.cameras.main.width;
+        const height = this.cameras.main.height;
         // Create stats card container
         this.statsPanel = this.add.container(20, 20)
             .setScrollFactor(0)
@@ -391,21 +568,21 @@ export class GameScene extends Scene {
         
         // Add background with gradient and rounded corners
         const cardWidth = 200;
-        const cardHeight = 120;
+        const cardHeight = this.roomType === 'vip' ? 170 : 130;
         const cardBg = this.add.graphics();
         cardBg.fillGradientStyle(
-            0x000033, 0x000033,  // Dark blue at top
-            0x000022, 0x000022,  // Darker blue at bottom
+            0x0d2828, 0x0d2828,  // Dark teal at top
+            0x081818, 0x081818,  // Darker teal at bottom
             1, 1, 1, 1
         );
         cardBg.fillRoundedRect(0, 0, cardWidth, cardHeight, 10);
-        cardBg.lineStyle(2, 0x3333ff, 0.8);
+        cardBg.lineStyle(2, 0x2d7a7a, 0.8);
         cardBg.strokeRoundedRect(0, 0, cardWidth, cardHeight, 10);
         this.statsPanel.add(cardBg);
         
         // Add title
         const titleBg = this.add.graphics();
-        titleBg.fillStyle(0x3333ff, 0.8);
+        titleBg.fillStyle(0x1a5555, 0.8);
         titleBg.fillRoundedRect(0, 0, cardWidth, 30, { tl: 10, tr: 10, bl: 0, br: 0 });
         this.statsPanel.add(titleBg);
         
@@ -463,47 +640,184 @@ export class GameScene extends Scene {
             strokeThickness: 2
         }).setOrigin(0, 0.5);
         this.statsPanel.add(this.fpsText);
+
+        if (this.roomType === 'vip') {
+            const vipIcon = this.add.image(20, 140, 'food')
+                .setTint(0xffcc00)
+                .setScale(1.2);
+            this.statsPanel.add(vipIcon);
+
+            this.vipCreditText = this.add.text(45, 140, 'Credit: 0', {
+                fontFamily: 'Arial',
+                fontSize: '16px',
+                color: '#ffeb8a',
+                stroke: '#000000',
+                strokeThickness: 2,
+            }).setOrigin(0, 0.5);
+            this.statsPanel.add(this.vipCreditText);
+
+            this.vipInfoText = this.add.text(10, cardHeight - 10, '', {
+                fontFamily: 'Arial',
+                fontSize: '12px',
+                color: '#ffe9b5',
+                stroke: '#000000',
+                strokeThickness: 2,
+            }).setOrigin(0, 1);
+            this.statsPanel.add(this.vipInfoText);
+        }
         
         // Create minimap
         this.createMinimap();
+        
+        // Create leaderboard UI (once)
+        this.createLeaderboard();
+        
+        // Quit button
+        this.createQuitButton(20, height-80);
     }
     
     private createLeaderboard() {
         const width = this.cameras.main.width;
         
-        // Create container for leaderboard - increase top margin even more
-        this.leaderboardPanel = this.add.container(width - 200, 80);
+        // Create container for leaderboard
+        this.leaderboardPanel = this.add.container(width - 130, 10);
         this.leaderboardPanel.setScrollFactor(0);
         this.leaderboardPanel.setDepth(100);
         
-        // Background - make it slightly larger and more transparent
-        const bg = this.add.rectangle(0, 0, 190, 230, 0x000000, 0.4);
-        this.leaderboardPanel.add(bg);
+        // Background with gradient (cached)
+        const bgWidth = 240;
+        const bgHeight = 300;
+        this.leaderboardBackground = this.add.graphics();
+        this.leaderboardBackground.fillGradientStyle(
+            0x0d2828, 0x0d2828,
+            0x081818, 0x081818,
+            1, 1, 1, 1
+        );
+        this.leaderboardBackground.fillRoundedRect(-bgWidth/2, 0, bgWidth, bgHeight, 10);
+        this.leaderboardBackground.lineStyle(2, 0x2d7a7a, 0.8);
+        this.leaderboardBackground.strokeRoundedRect(-bgWidth/2, 0, bgWidth, bgHeight, 10);
+        this.leaderboardPanel.add(this.leaderboardBackground);
         
-        // Title - adjust position and style
-        const title = this.add.text(0, -90, 'Leaderboard', {
+        // Title background
+        const titleBg = this.add.graphics();
+        titleBg.fillStyle(0x1a5555, 0.8);
+        titleBg.fillRoundedRect(-bgWidth/2, 0, bgWidth, 40, { tl: 10, tr: 10, bl: 0, br: 0 });
+        this.leaderboardPanel.add(titleBg);
+        
+        // Title (cached)
+        this.leaderboardTitle = this.add.text(0, 20, 'LEADERBOARD', { 
             fontFamily: 'Arial',
             fontSize: '20px',
+            fontStyle: 'bold',
             color: '#ffffff',
             stroke: '#000000',
-            strokeThickness: 3
+            strokeThickness: 2
         }).setOrigin(0.5, 0.5);
-        this.leaderboardPanel.add(title);
+        this.leaderboardPanel.add(this.leaderboardTitle);
         
-        // Placeholder for player entries - increase spacing
-        for (let i = 0; i < 5; i++) {
-            const entry = this.add.text(
-                -80, -50 + i * 35,  // Increased vertical spacing from 30 to 35
-                `${i + 1}. ---`,
-                {
+        // Column headers (cached)
+        const headerY = 50;
+        this.leaderboardHeaders = {
+            rank: this.add.text(-bgWidth/2 + 20, headerY, 'RANK', { 
                     fontFamily: 'Arial',
-                    fontSize: '16px',
-                    color: '#ffffff',
-                    stroke: '#000000',
-                    strokeThickness: 1
-                }
-            ).setName(`leaderboard-entry-${i}`);
-            this.leaderboardPanel.add(entry);
+                fontSize: '12px',
+                color: '#aaaaff',
+                fontStyle: 'bold'
+            }),
+            name: this.add.text(-bgWidth/2 + 60, headerY, 'NAME', { 
+                fontFamily: 'Arial', 
+                fontSize: '12px',
+                color: '#aaaaff',
+                fontStyle: 'bold'
+            }),
+            score: this.add.text(-bgWidth/2 + 140, headerY, 'SCORE', { 
+                fontFamily: 'Arial', 
+                fontSize: '12px',
+                color: '#aaaaff',
+                fontStyle: 'bold'
+            }),
+            kills: this.add.text(-bgWidth/2 + 190, headerY, 'KILLS', { 
+                fontFamily: 'Arial', 
+                fontSize: '12px',
+                color: '#aaaaff',
+                fontStyle: 'bold'
+            })
+        };
+        
+        this.leaderboardPanel.add(this.leaderboardHeaders.rank);
+        this.leaderboardPanel.add(this.leaderboardHeaders.name);
+        this.leaderboardPanel.add(this.leaderboardHeaders.score);
+        this.leaderboardPanel.add(this.leaderboardHeaders.kills);
+        
+        // Separator line
+        const separator = this.add.graphics();
+        separator.lineStyle(1, 0x2d7a7a, 0.5);
+        separator.lineBetween(-bgWidth/2 + 10, headerY + 15, bgWidth/2 - 10, headerY + 15);
+        this.leaderboardPanel.add(separator);
+        
+        // Create 10 player entries (cached for reuse)
+        for (let i = 0; i < 10; i++) {
+            const rowY = 75 + (i * 22);
+            
+            // Row background (will be shown only for current player)
+            const rowBg = this.add.graphics();
+            rowBg.setVisible(false); // Hidden by default
+            this.leaderboardPanel.add(rowBg);
+            
+            // Rank text
+            const rankText = this.add.text(-bgWidth/2 + 20, rowY, '', { 
+                fontFamily: 'Arial', 
+                fontSize: '14px',
+                color: '#ffffff'
+            }).setOrigin(0, 0.5);
+            
+            // Color circle
+            const colorCircle = this.add.graphics();
+            
+            // Name text
+            const nameText = this.add.text(-bgWidth/2 + 65, rowY, '', { 
+                fontFamily: 'Arial', 
+                fontSize: '14px',
+                color: '#ffffff'
+            }).setOrigin(0, 0.5);
+            
+            // Score text
+            const scoreText = this.add.text(-bgWidth/2 + 140, rowY, '', { 
+                fontFamily: 'Arial', 
+                fontSize: '14px',
+                color: '#ffffff'
+            }).setOrigin(0, 0.5);
+            
+            // Kills text
+            const killsText = this.add.text(-bgWidth/2 + 190, rowY, '', { 
+                fontFamily: 'Arial', 
+                fontSize: '14px',
+                color: '#ffffff'
+            }).setOrigin(0, 0.5);
+            
+            // Add to container
+            this.leaderboardPanel.add(rankText);
+            this.leaderboardPanel.add(colorCircle);
+            this.leaderboardPanel.add(nameText);
+            this.leaderboardPanel.add(scoreText);
+            this.leaderboardPanel.add(killsText);
+            
+            // Cache entry objects
+            this.leaderboardEntries.set(i, {
+                rankText,
+                colorCircle,
+                nameText,
+                scoreText,
+                killsText,
+                rowBg
+            });
+            
+            // Hide all entries by default
+            rankText.setVisible(false);
+            colorCircle.setVisible(false);
+            nameText.setVisible(false);
+            scoreText.setVisible(false);
+            killsText.setVisible(false);
         }
     }
     
@@ -514,9 +828,9 @@ export class GameScene extends Scene {
         
         // Create a background for the minimap
         const minimapBg = this.add.graphics();
-        minimapBg.fillStyle(0x000033, 0.7); // Dark blue background with transparency
+        minimapBg.fillStyle(0x0d2828, 0.7); // Dark teal background with transparency
         minimapBg.fillRoundedRect(0, 0, minimapSize + 10, minimapSize + 10, 8); // Slightly larger than the minimap with rounded corners
-        minimapBg.lineStyle(2, 0x3333ff, 0.8); // Blue border
+        minimapBg.lineStyle(2, 0x2d7a7a, 0.8); // Teal border
         minimapBg.strokeRoundedRect(0, 0, minimapSize + 10, minimapSize + 10, 8);
         
         // Position the background in the bottom right corner
@@ -652,12 +966,22 @@ export class GameScene extends Scene {
         });
         
         // Add click handler
-        this.menuButton.on('pointerdown', () => {
-            console.log('Menu button clicked');
-            if (this.room) {
-                this.room.leave();
+        this.menuButton.on('pointerdown', async () => {
+            if (this.isQuitting) {
+                return;
             }
-            this.scene.start('MenuScene');
+
+            console.log('Menu button clicked');
+            this.isQuitting = true;
+
+            try {
+                await this.leaveRoomSafely();
+            } catch (error) {
+                console.error('Error leaving room from menu button:', error);
+            } finally {
+                // Emit event to return to React menu
+                EventBus.emit('game-exit');
+            }
         });
         
         // Hide everything by default
@@ -705,10 +1029,11 @@ export class GameScene extends Scene {
     }
     
     private startBoost() {
-        if (!this.room) return;
+        const room = this.room;
+        if (!room || this.isQuitting) return;
         
         this.isBoosting = true;
-        this.room.send('boost', true);
+        room.send('boost', true);
         
         // Play boost sound
         this.boostSound.play({ volume: 0.3 });
@@ -720,10 +1045,11 @@ export class GameScene extends Scene {
     }
     
     private stopBoost() {
-        if (!this.room) return;
+        const room = this.room;
+        if (!room || this.isQuitting) return;
         
         this.isBoosting = false;
-        this.room.send('boost', false);
+        room.send('boost', false);
         
         // Stop particle effect
         if (this.boostEffect) {
@@ -731,8 +1057,10 @@ export class GameScene extends Scene {
         }
     }
     
-    private updateSnakes() {
+    private updateSnakes(delta: number) {
         if (!this.gameState) return;
+        const normalizedDelta = Number.isFinite(delta) ? delta : 16.6667;
+        const baseHeadLerp = (normalizedDelta / 16.6667) * this.headLerpScale;
         
         // First, remove snakes that are no longer in the game
         this.snakes.forEach((snake, id) => {
@@ -751,6 +1079,7 @@ export class GameScene extends Scene {
                 
                 // Remove segment history
                 this.playerSegmentHistories.delete(id);
+                this.playerRenderPositions.delete(id);
             }
         });
         
@@ -763,13 +1092,24 @@ export class GameScene extends Scene {
             const skinId = playerData.skinId || 0;
             
             // Get or create snake group
-            let snake = this.snakes.get(id);
-            if (!snake) {
+            let snake = this.snakes.get(id) as Phaser.GameObjects.Group | undefined;
+            let createdNewSnake = false;
+
+            if (!snake || !(snake as any).children) {
+                if (snake && !(snake as any).children) {
+                    snake.destroy(true);
+                }
                 snake = this.add.group();
                 this.snakes.set(id, snake);
-                
-                // Create player name text with glow effect
-                const nameText = this.add.text(0, 0, playerData.name, {
+                createdNewSnake = true;
+            }
+
+            let nameText = this.playerTexts.get(id);
+            if (!nameText || !nameText.scene) {
+                if (nameText) {
+                    nameText.destroy();
+                }
+                nameText = this.add.text(0, 0, playerData.name, {
                     fontFamily: 'Arial',
                     fontSize: '18px',
                     color: '#ffffff',
@@ -786,83 +1126,70 @@ export class GameScene extends Scene {
                 }).setOrigin(0.5, 0.5);
                 nameText.setDepth(100);
                 this.playerTexts.set(id, nameText);
-                
-                // Create initial segments (5 is the default)
-                const initialSegments = 5;
-                for (let i = 0; i < initialSegments; i++) {
-                    const isHead = i === 0;
-                    // Apply skin to texture name
-                    const texture = isHead ? `snake-head-${skinId}` : `snake-body-${skinId}`;
-                    
-                    // Fallback to default textures if the skin-specific ones don't exist
-                    const textureExists = this.textures.exists(texture);
-                    const finalTexture = textureExists ? texture : (isHead ? 'snake-head' : 'snake-body');
-                    
-                    const newSegment = this.add.image(0, 0, finalTexture);
-                    
-                    // Apply color tint
-                    newSegment.setTint(parseInt(color.replace('#', '0x')));
-                    
-                    // Add to snake group
-                    snake.add(newSegment);
-                    
-                    // Make head face the right direction
-                    if (isHead) {
-                        newSegment.setOrigin(0.5, 0.5);
-                    }
-                    
-                    // Set appropriate depths for snake segments
-                    newSegment.setDepth(isHead ? 20 : 10);
-                    
-                    // Add glow effect to head
-                    if (isHead) {
-                        // Create a glow sprite behind the head
-                        const glow = this.add.image(0, 0, finalTexture)
-                            .setTint(parseInt(color.replace('#', '0x')))
-                            .setAlpha(0.3)
-                            .setScale(1.5);
-                        glow.setDepth(19); // Just below the head
-                        
-                        // Add the glow to the snake group
-                        snake.add(glow);
-                        
-                        // Store reference to the glow for updates
-                        newSegment.setData('glow', glow);
-                    }
-                }
+            } else {
+                nameText.setText(playerData.name);
             }
             
-            // Ensure we have the right number of segments based on score
-            const targetSegmentCount = 5 + Math.floor(playerData.score);
-            const currentSegmentCount = snake.getChildren().length;
-            
-            // Adjust for the glow object (1 glow per snake)
-            const actualSegmentCount = currentSegmentCount - 1;
-            
-            if (actualSegmentCount < targetSegmentCount) {
-                // Add segments if needed
-                for (let i = actualSegmentCount; i < targetSegmentCount; i++) {
-                    const texture = `snake-body-${skinId}`;
-                    const textureExists = this.textures.exists(texture);
-                    const finalTexture = textureExists ? texture : 'snake-body';
-                    
-                    const newSegment = this.add.image(0, 0, finalTexture);
-                    newSegment.setTint(parseInt(color.replace('#', '0x')));
-                    newSegment.setDepth(10);
-                    snake.add(newSegment);
+            if (createdNewSnake && snake) {
+                const initialSegments = this.baseSnakeSegments;
+                for (let i = 0; i < initialSegments; i++) {
+                    const isHead = i === 0;
+                    const segment = this.add.graphics();
+                    segment.setData('isHead', isHead);
+                    segment.setData('color', color);
+                    segment.setDepth(isHead ? 20 : 10);
+                    snake.add(segment);
                 }
-            } else if (actualSegmentCount > targetSegmentCount) {
+            }
+            if (!snake) {
+                return;
+            }
+
+            const score = Number.isFinite(playerData.score) ? Math.max(0, playerData.score) : 0;
+            const segmentGrowth = this.computeProgressiveGrowth(
+                score,
+                this.segmentGrowthBaseThreshold,
+                this.segmentGrowthThresholdIncrement
+            );
+
+            // Ensure we have the right number of segments based on score
+            const segments = snake.getChildren();
+            const targetSegmentCount = this.baseSnakeSegments + segmentGrowth.level;
+            const currentSegmentCount = segments.length;
+            
+            if (currentSegmentCount < targetSegmentCount) {
+                // Add segments if needed
+                for (let i = currentSegmentCount; i < targetSegmentCount; i++) {
+                    // Create graphics object for new segment
+                    const segment = this.add.graphics();
+                    segment.setData('isHead', false);
+                    segment.setData('color', color);
+                    segment.setDepth(10);
+                    snake.add(segment);
+                }
+            } else if (currentSegmentCount > targetSegmentCount) {
                 // Remove segments if needed
-                const children = snake.getChildren();
-                // Skip the first two objects (head and glow)
-                for (let i = targetSegmentCount + 1; i < children.length; i++) {
-                    children[i].destroy();
+                for (let i = targetSegmentCount; i < segments.length; i++) {
+                    segments[i].destroy();
                 }
             }
             
             // Get the head position from the server
             const headPosition = playerData.headPosition;
             if (!headPosition) return;
+
+            const previousRenderPosition = this.playerRenderPositions.get(id);
+            const clampedHeadLerp = Phaser.Math.Clamp(baseHeadLerp, this.headLerpMin, this.headLerpMax);
+            const effectiveHeadLerp = playerData.boosting ? Math.min(clampedHeadLerp * 1.2, 0.75) : clampedHeadLerp;
+            const renderX = previousRenderPosition
+                ? Phaser.Math.Linear(previousRenderPosition.x, headPosition.x, effectiveHeadLerp)
+                : headPosition.x;
+            const renderY = previousRenderPosition
+                ? Phaser.Math.Linear(previousRenderPosition.y, headPosition.y, effectiveHeadLerp)
+                : headPosition.y;
+            const renderPosition = { x: renderX, y: renderY };
+
+            this.playerRenderPositions.set(id, renderPosition);
             
             // Get or create segment history for this player
             let segmentHistory = this.playerSegmentHistories.get(id);
@@ -871,126 +1198,391 @@ export class GameScene extends Scene {
                 this.playerSegmentHistories.set(id, segmentHistory);
             }
             
-            // Add current head position to history
-            segmentHistory.unshift({x: headPosition.x, y: headPosition.y});
+            const historyHead = segmentHistory[0];
+            if (
+                !historyHead ||
+                Phaser.Math.Distance.Between(historyHead.x, historyHead.y, renderPosition.x, renderPosition.y) > 0.1
+            ) {
+                segmentHistory.unshift({ x: renderPosition.x, y: renderPosition.y });
+            }
             
             // Trim history to prevent memory issues
             if (segmentHistory.length > this.historySize) {
-                segmentHistory.pop();
+                segmentHistory.length = this.historySize;
             }
             
-            // Update head position
-            const children = snake.getChildren();
-            const headObj = children[0] as Phaser.GameObjects.Image;
-            const glowObj = headObj.getData('glow') as Phaser.GameObjects.Image;
+            const headObj = segments[0] as Phaser.GameObjects.Graphics;
+            const colorInt = parseInt(color.replace('#', '0x'));
+            const radiusGrowth = this.computeProgressiveGrowth(
+                score,
+                this.radiusGrowthBaseThreshold,
+                this.radiusGrowthThresholdIncrement
+            );
+            const scaledGrowth = (radiusGrowth.level + radiusGrowth.progress) * this.radiusGrowthPerLevel;
+            const baseScale = Math.min(this.maxSnakeScale, 1 + scaledGrowth);
+            const snakeRadius = this.baseSnakeRadius * baseScale;
+
+            if (createdNewSnake && segmentHistory.length === 1) {
+                const maxDistanceNeeded = segments.length * this.segmentSpacing;
+                for (let dist = this.segmentSpacing; dist <= maxDistanceNeeded; dist += this.segmentSpacing) {
+                    segmentHistory.push({ x: renderPosition.x, y: renderPosition.y });
+                }
+            }
             
             if (headObj) {
-                // Apply interpolation for smoother movement
-                const lerpFactor = 0.3;
-                
-                // Get current position
-                const currentX = headObj.x;
-                const currentY = headObj.y;
-                
-                // Calculate interpolated position
-                const newX = currentX + (headPosition.x - currentX) * lerpFactor;
-                const newY = currentY + (headPosition.y - currentY) * lerpFactor;
-                
-                // Update position
-                headObj.setPosition(newX, newY);
-                
-                // Update glow position
-                if (glowObj) {
-                    glowObj.setPosition(newX, newY);
-                }
-                
-                // Calculate base scale based on score
-                const baseScale = Math.min(2.0, 1 + (playerData.score / 50));
-                headObj.setScale(baseScale);
-                
-                // Update head rotation based on angle
-                headObj.setRotation(Phaser.Math.DegToRad(playerData.angle + 90));
-                
-                // Update glow rotation
-                if (glowObj) {
-                    glowObj.setRotation(Phaser.Math.DegToRad(playerData.angle + 90));
-                }
-                
-                // Add visual effect for boosting
+                headObj.setPosition(renderPosition.x, renderPosition.y);
+
+                headObj.clear();
+
                 if (playerData.boosting) {
-                    headObj.setAlpha(0.8 + Math.sin(this.time.now * 0.01) * 0.2); // Pulsing effect
-                    headObj.setScale(baseScale * 1.2); // Make head slightly larger when boosting
-                    
-                    // Make glow more intense when boosting
-                    if (glowObj) {
-                        glowObj.setAlpha(0.5 + Math.sin(this.time.now * 0.01) * 0.2);
-                        glowObj.setScale(baseScale * 2.0);
-                    }
-                    
-                    // Add trail particles when boosting
-                    if (id === this.playerId && this.time.now % 5 === 0) {
-                        this.addTrailParticle(newX, newY, color);
-                    }
-                } else {
-                    headObj.setAlpha(1);
-                    headObj.setScale(baseScale);
-                    
-                    // Normal glow
-                    if (glowObj) {
-                        glowObj.setAlpha(0.3);
-                        glowObj.setScale(baseScale * 1.5);
-                    }
+                    headObj.fillStyle(colorInt, 0.22);
+                    headObj.fillCircle(0, 0, snakeRadius * 1.28);
                 }
                 
-                // Update all other segments based on history
-                // Skip the glow object in the children array
-                for (let i = 1; i < children.length; i++) {
-                    // Skip the glow object
-                    if (children[i] === glowObj) continue;
-                    
-                    const segmentObj = children[i] as Phaser.GameObjects.Image;
+                this.drawSnakeSegment(headObj, snakeRadius, colorInt, {
+                    shadowOffsetX: 3,
+                    shadowOffsetY: 4,
+                    shadowScale: 1.08,
+                    highlight: true
+                });
+
+                this.updateBlinkEffect(id);
+                this.drawSnakeEyes(headObj, playerData.angle, snakeRadius, playerData.boosting, id);
+            }
+
+            for (let i = 1; i < segments.length; i++) {
+                const segmentObj = segments[i] as Phaser.GameObjects.Graphics;
                     if (!segmentObj) continue;
                     
-                    // Calculate history index based on segment spacing
-                    const historyIndex = Math.min(
-                        Math.floor((i-1) * (this.segmentSpacing / playerData.speed)), 
-                        segmentHistory.length - 1
-                    );
-                    
-                    if (segmentHistory[historyIndex]) {
-                        // Apply interpolation for smoother movement
-                        const lerpFactor = Math.max(0.05, 0.2 - ((i-1) * 0.01));
-                        
-                        // Get current position
-                        const currentX = segmentObj.x;
-                        const currentY = segmentObj.y;
-                        
-                        // Get target position from history
-                        const targetX = segmentHistory[historyIndex].x;
-                        const targetY = segmentHistory[historyIndex].y;
-                        
-                        // Calculate interpolated position
-                        const newX = currentX + (targetX - currentX) * lerpFactor;
-                        const newY = currentY + (targetY - currentY) * lerpFactor;
-                        
-                        // Update position
-                        segmentObj.setPosition(newX, newY);
-                        
-                        // Apply scale based on position in snake
-                        const segmentScale = baseScale * Math.max(0.6, 1 - ((i-1) * 0.02));
-                        segmentObj.setScale(segmentScale);
-                        
-                        // Add subtle pulsing effect to segments
-                        const pulseAmount = 0.05 * Math.sin((this.time.now * 0.005) + (i * 0.5));
-                        segmentObj.setScale(segmentScale * (1 + pulseAmount));
-                        
-                        // Add subtle alpha variation for a more organic look
-                        const alphaVariation = 0.1 * Math.sin((this.time.now * 0.003) + (i * 0.3));
-                        segmentObj.setAlpha(0.9 + alphaVariation);
-                    }
+                const targetDistance = i * this.segmentSpacing;
+                const targetPosition = this.getPositionFromHistory(segmentHistory, targetDistance, renderPosition);
+
+                const currentX = Number.isFinite(segmentObj.x) ? segmentObj.x : targetPosition.x;
+                const currentY = Number.isFinite(segmentObj.y) ? segmentObj.y : targetPosition.y;
+
+                let newX = targetPosition.x;
+                let newY = targetPosition.y;
+
+                if (!playerData.boosting) {
+                    const lerpFactor = Math.max(0.35, 0.6 - i * 0.02);
+                    newX = Phaser.Math.Linear(currentX, targetPosition.x, lerpFactor);
+                    newY = Phaser.Math.Linear(currentY, targetPosition.y, lerpFactor);
                 }
+
+                const previousSegment = i === 1 ? headObj : (segments[i - 1] as Phaser.GameObjects.Graphics);
+                const clamped = this.clampToSpacing(
+                    previousSegment.x,
+                    previousSegment.y,
+                    newX,
+                    newY,
+                    this.segmentSpacing
+                );
+
+                segmentObj.setPosition(clamped.x, clamped.y);
+
+                const segmentRadius = snakeRadius;
+
+                segmentObj.clear();
+                this.drawSnakeSegment(segmentObj, segmentRadius, colorInt);
             }
         });
+    }
+    
+    private computeProgressiveGrowth(
+        rawScore: number,
+        baseThreshold: number,
+        thresholdIncrement: number
+    ): { level: number; nextThreshold: number; progress: number } {
+        const score = Number.isFinite(rawScore) ? Math.max(0, rawScore) : 0;
+        const sanitizedBase = baseThreshold > 0 ? baseThreshold : 1;
+
+        if (score <= 0) {
+            return {
+                level: 0,
+                nextThreshold: sanitizedBase,
+                progress: 0
+            };
+        }
+
+        if (thresholdIncrement <= 0) {
+            const level = Math.floor(score / sanitizedBase);
+            const consumed = level * sanitizedBase;
+            const progress = sanitizedBase > 0 ? Phaser.Math.Clamp((score - consumed) / sanitizedBase, 0, 1) : 0;
+
+            return {
+                level,
+                nextThreshold: sanitizedBase,
+                progress
+            };
+        }
+
+        const a = thresholdIncrement / 2;
+        const b = sanitizedBase - thresholdIncrement / 2;
+        const discriminant = b * b + 4 * a * score;
+        const sqrtDiscriminant = Math.sqrt(discriminant);
+        const rawLevel = Math.floor(Math.max(0, (-b + sqrtDiscriminant) / (2 * a)));
+
+        const consumed = rawLevel * sanitizedBase + (thresholdIncrement * rawLevel * (rawLevel - 1)) / 2;
+        const nextThreshold = sanitizedBase + rawLevel * thresholdIncrement;
+        const progress = nextThreshold > 0 ? Phaser.Math.Clamp((score - consumed) / nextThreshold, 0, 1) : 0;
+
+        return {
+            level: rawLevel,
+            nextThreshold,
+            progress
+        };
+    }
+
+    private getPositionFromHistory(
+        history: Array<{ x: number; y: number }>,
+        distance: number,
+        fallback: { x: number; y: number }
+    ): { x: number; y: number } {
+        if (!history.length) {
+            return { x: fallback.x, y: fallback.y };
+        }
+
+        let accumulated = 0;
+
+        for (let index = 0; index < history.length - 1; index++) {
+            const currentPoint = history[index];
+            const nextPoint = history[index + 1];
+
+            const segmentDistance = Phaser.Math.Distance.Between(
+                currentPoint.x,
+                currentPoint.y,
+                nextPoint.x,
+                nextPoint.y
+            );
+
+            if (segmentDistance === 0) {
+                continue;
+            }
+
+            if (accumulated + segmentDistance >= distance) {
+                const t = (distance - accumulated) / segmentDistance;
+                return {
+                    x: Phaser.Math.Linear(currentPoint.x, nextPoint.x, t),
+                    y: Phaser.Math.Linear(currentPoint.y, nextPoint.y, t)
+                };
+            }
+
+            accumulated += segmentDistance;
+        }
+
+        const lastPoint = history[history.length - 1];
+        return {
+            x: lastPoint?.x ?? fallback.x,
+            y: lastPoint?.y ?? fallback.y
+        };
+    }
+
+    private clampToSpacing(
+        anchorX: number,
+        anchorY: number,
+        targetX: number,
+        targetY: number,
+        spacing: number
+    ): { x: number; y: number } {
+        const dx = targetX - anchorX;
+        const dy = targetY - anchorY;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        if (distance <= spacing || distance === 0) {
+            return { x: targetX, y: targetY };
+        }
+
+        const ratio = spacing / distance;
+        return {
+            x: anchorX + dx * ratio,
+            y: anchorY + dy * ratio
+        };
+    }
+    
+    private drawSnakeEyes(graphics: Phaser.GameObjects.Graphics, angle: number, headRadius: number, isBoosting: boolean = false, snakeId: string) {
+        // Check if eyes are blinking
+        const isBlinking = this.isBlinking.get(snakeId) || false;
+        
+        // Calculate eye positions based on snake direction
+        const angleRad = Phaser.Math.DegToRad(angle);
+        
+        // ===== BIGGER EYES =====
+        const eyeDistance = headRadius * 0.45; // Distance from center (increased)
+        const baseEyeRadius = headRadius * 0.35; // Eye size - MUCH BIGGER (increased from 0.2 to 0.35)
+        
+        // When boosting, make eyes even bigger
+        const eyeRadius = isBoosting ? baseEyeRadius * 1.15 : baseEyeRadius;
+        
+        // Calculate positions for both eyes (left and right of center)
+        const perpAngle = angleRad + Math.PI / 2; // Perpendicular to direction
+        
+        // Left eye
+        const leftEyeX = Math.cos(perpAngle) * eyeDistance;
+        const leftEyeY = Math.sin(perpAngle) * eyeDistance;
+        
+        // Right eye  
+        const rightEyeX = Math.cos(perpAngle + Math.PI) * eyeDistance;
+        const rightEyeY = Math.sin(perpAngle + Math.PI) * eyeDistance;
+        
+        // Move eyes slightly forward
+        const forwardOffset = headRadius * 0.35;
+        const forwardX = Math.cos(angleRad) * forwardOffset;
+        const forwardY = Math.sin(angleRad) * forwardOffset;
+        
+        if (isBlinking) {
+            // Draw closed eyes (horizontal line)
+            graphics.lineStyle(3, 0x000000, 1);
+            graphics.beginPath();
+            graphics.moveTo(leftEyeX + forwardX - eyeRadius, leftEyeY + forwardY);
+            graphics.lineTo(leftEyeX + forwardX + eyeRadius, leftEyeY + forwardY);
+            graphics.strokePath();
+            
+            graphics.beginPath();
+            graphics.moveTo(rightEyeX + forwardX - eyeRadius, rightEyeY + forwardY);
+            graphics.lineTo(rightEyeX + forwardX + eyeRadius, rightEyeY + forwardY);
+            graphics.strokePath();
+        } else {
+            // ===== DRAW LEFT EYE =====
+            // Eye white with subtle outline
+            graphics.lineStyle(2, 0x000000, 0.5);
+        graphics.fillStyle(0xffffff, 1); // White
+        graphics.fillCircle(leftEyeX + forwardX, leftEyeY + forwardY, eyeRadius);
+            graphics.strokeCircle(leftEyeX + forwardX, leftEyeY + forwardY, eyeRadius);
+            
+            // Colored iris (light blue/cyan for more character)
+            graphics.fillStyle(0x4db8ff, 1);
+            graphics.fillCircle(leftEyeX + forwardX, leftEyeY + forwardY, eyeRadius * 0.7);
+            
+            // Pupil - moves slightly in direction of movement
+            const pupilRadius = eyeRadius * 0.4;
+            const pupilOffsetX = Math.cos(angleRad) * (eyeRadius * 0.15);
+            const pupilOffsetY = Math.sin(angleRad) * (eyeRadius * 0.15);
+            
+        graphics.fillStyle(0x000000, 1); // Black pupil
+            graphics.fillCircle(
+                leftEyeX + forwardX + pupilOffsetX, 
+                leftEyeY + forwardY + pupilOffsetY, 
+                pupilRadius
+            );
+            
+            // Highlight for shine effect (makes eyes look alive)
+            graphics.fillStyle(0xffffff, 0.9);
+            graphics.fillCircle(
+                leftEyeX + forwardX + pupilOffsetX - pupilRadius * 0.3, 
+                leftEyeY + forwardY + pupilOffsetY - pupilRadius * 0.3, 
+                pupilRadius * 0.4
+            );
+        
+            // ===== DRAW RIGHT EYE =====
+            // Eye white with subtle outline
+            graphics.lineStyle(2, 0x000000, 0.5);
+        graphics.fillStyle(0xffffff, 1); // White
+        graphics.fillCircle(rightEyeX + forwardX, rightEyeY + forwardY, eyeRadius);
+            graphics.strokeCircle(rightEyeX + forwardX, rightEyeY + forwardY, eyeRadius);
+            
+            // Colored iris
+            graphics.fillStyle(0x4db8ff, 1);
+            graphics.fillCircle(rightEyeX + forwardX, rightEyeY + forwardY, eyeRadius * 0.7);
+            
+            // Pupil - moves slightly in direction of movement
+        graphics.fillStyle(0x000000, 1); // Black pupil
+            graphics.fillCircle(
+                rightEyeX + forwardX + pupilOffsetX, 
+                rightEyeY + forwardY + pupilOffsetY, 
+                pupilRadius
+            );
+            
+            // Highlight for shine effect
+            graphics.fillStyle(0xffffff, 0.9);
+            graphics.fillCircle(
+                rightEyeX + forwardX + pupilOffsetX - pupilRadius * 0.3, 
+                rightEyeY + forwardY + pupilOffsetY - pupilRadius * 0.3, 
+                pupilRadius * 0.4
+            );
+        }
+    }
+
+    private drawSnakeSegment(
+        graphics: Phaser.GameObjects.Graphics,
+        radius: number,
+        baseColor: number,
+        options?: {
+            shadowOffsetX?: number;
+            shadowOffsetY?: number;
+            shadowScale?: number;
+            highlight?: boolean;
+        }
+    ) {
+        const { shadowOffsetX = 2, shadowOffsetY = 3, shadowScale = 1.05, highlight = false } = options ?? {};
+
+        graphics.fillStyle(0x000000, 0.18);
+        graphics.fillCircle(shadowOffsetX, shadowOffsetY, radius * shadowScale);
+
+        const outerGlowRadius = radius * 1.18;
+        const outerGlowSteps = 4;
+        for (let i = outerGlowSteps; i > 0; i--) {
+            const t = i / outerGlowSteps;
+            const glowRadius = Phaser.Math.Linear(radius * 1.06, outerGlowRadius, t);
+            const glowAlpha = Phaser.Math.Linear(0.05, 0.18, t);
+            const glowColor = this.interpolateColor(baseColor, 0x000000, 0.35 * t);
+            graphics.fillStyle(glowColor, glowAlpha);
+            graphics.fillCircle(0, 0, glowRadius);
+        }
+
+        const steps = 12;
+        const centerColor = this.interpolateColor(baseColor, 0xffffff, 0.6);
+        const edgeColor = this.interpolateColor(baseColor, 0x000000, 0.22);
+
+        for (let i = steps; i >= 0; i--) {
+            const t = i / steps;
+            const color = this.interpolateColor(edgeColor, centerColor, 1 - t);
+            const alpha = Phaser.Math.Linear(0.35, 0.96, 1 - t);
+            const currentRadius = radius * (0.32 + 0.68 * t);
+            graphics.fillStyle(color, alpha);
+            graphics.fillCircle(0, 0, currentRadius);
+        }
+
+        if (highlight) {
+            graphics.fillStyle(0xffffff, 0.12);
+            graphics.fillCircle(-radius * 0.28, -radius * 0.28, radius * 0.48);
+        }
+    }
+
+    private interpolateColor(startColor: number, endColor: number, t: number): number {
+        const start = Phaser.Display.Color.ValueToColor(startColor);
+        const end = Phaser.Display.Color.ValueToColor(endColor);
+
+        const r = Phaser.Math.Linear(start.red, end.red, t);
+        const g = Phaser.Math.Linear(start.green, end.green, t);
+        const b = Phaser.Math.Linear(start.blue, end.blue, t);
+
+        return Phaser.Display.Color.GetColor(Math.round(r), Math.round(g), Math.round(b));
+    }
+    
+    // Update blink effect for each snake
+    private updateBlinkEffect(snakeId: string) {
+        const now = this.time.now;
+        
+        // Get or initialize timer for this snake
+        let blinkTimer = this.blinkTimers.get(snakeId) || 0;
+        
+        // Check if currently blinking
+        const isBlinking = this.isBlinking.get(snakeId) || false;
+        
+        if (isBlinking) {
+            // Blink duration: 100ms
+            if (now - blinkTimer > 100) {
+                this.isBlinking.set(snakeId, false);
+                // Set next blink time (random between 2-5 seconds)
+                this.blinkTimers.set(snakeId, now + Phaser.Math.Between(2000, 5000));
+            }
+        } else {
+            // Check if it's time to blink
+            if (now > blinkTimer) {
+                this.isBlinking.set(snakeId, true);
+                this.blinkTimers.set(snakeId, now);
+            }
+        }
     }
     
     private addTrailParticle(x: number, y: number, color: string) {
@@ -1016,11 +1608,22 @@ export class GameScene extends Scene {
         // First, handle removed foods
         this.foods.forEach((foodSprite, foodId) => {
             if (!this.gameState.foods.has(foodId)) {
+                // Kill all tweens to prevent memory leak
+                this.stopFoodTweens(foodSprite);
+                
                 // Remove glow if it exists
                 const glow = foodSprite.getData('glow');
                 if (glow) {
+                    this.tweens.killTweensOf(glow); // Also kill glow tweens
                     glow.destroy();
                 }
+                
+                // Clear tween references
+                foodSprite.setData('attractTween', null);
+                foodSprite.setData('normalTween', null);
+                foodSprite.setData('flashTween', null);
+                foodSprite.setData('rotationTween', null);
+                foodSprite.setData('isAttracting', false);
                 
                 foodSprite.destroy();
                 this.foods.delete(foodId);
@@ -1053,6 +1656,12 @@ export class GameScene extends Scene {
                 if (foodSprite) {
                     // Apply the server position
                     foodSprite.setPosition(position.x, position.y);
+                    const previousValue = foodSprite.getData('value');
+                    if (previousValue !== value) {
+                        this.applyFoodAppearance(foodSprite, value, value === 1);
+                    } else {
+                        foodSprite.setData('value', value);
+                    }
                     
                     // Update glow position if it exists
                     const glow = foodSprite.getData('glow');
@@ -1087,27 +1696,155 @@ export class GameScene extends Scene {
                                 ease: 'Sine.easeInOut'
                             });
                             
-                            // Add rotation animation to special food
-                            this.tweens.add({
-                                targets: foodSprite,
-                                angle: 360,
-                                duration: 3000,
-                                repeat: -1,
-                                ease: 'Linear'
-                            });
+                            this.startFoodIdleTweens(foodSprite, true);
                         } else if (value === 1 && glow) {
                             // Remove glow for normal food
                             glow.destroy();
                             foodSprite.setData('glow', null);
                             
                             // Stop rotation animation
-                            this.tweens.killTweensOf(foodSprite);
                             foodSprite.setAngle(0);
+                            this.startFoodIdleTweens(foodSprite, false);
                         }
                     }
                 }
             }
         });
+    }
+    
+    private getRandomFoodColor(): number {
+        const index = Phaser.Math.Between(0, this.foodColorPalette.length - 1);
+        return this.foodColorPalette[index];
+    }
+
+    private ensureFoodTextures(): void {
+        this.foodColorPalette.forEach((color) => {
+            this.getFoodTextureKey(color);
+        });
+    }
+
+    private getFoodTextureKey(color: number): string {
+        const existing = this.foodTextureKeys.get(color);
+        if (existing) {
+            return existing;
+        }
+
+        const colorHex = color.toString(16).padStart(6, '0');
+        const key = `food-color-${colorHex}`;
+
+        if (!this.textures.exists(key)) {
+            const size = 32;
+            const radius = size / 2 - 2;
+            const graphics = this.add.graphics({ x: 0, y: 0 });
+            graphics.setVisible(false);
+            graphics.fillStyle(color, 1);
+            graphics.fillCircle(size / 2, size / 2, radius);
+            graphics.lineStyle(2, 0x000000, 0.8);
+            graphics.strokeCircle(size / 2, size / 2, radius);
+            graphics.generateTexture(key, size, size);
+            graphics.destroy();
+        }
+
+        this.foodTextureKeys.set(color, key);
+        return key;
+    }
+
+    private applyFoodAppearance(
+        foodSprite: Phaser.GameObjects.Image,
+        value: number,
+        forceNewColor: boolean = false
+    ): void {
+        foodSprite.setData('value', value);
+
+        const isSpecial = value > 1;
+
+        if (isSpecial) {
+            foodSprite.clearTint();
+            foodSprite.setData('color', null);
+            if (foodSprite.texture.key !== 'special-food') {
+                foodSprite.setTexture('special-food');
+            }
+        } else {
+            let color = foodSprite.getData('color') as number | null;
+            if (!color || forceNewColor) {
+                color = this.getRandomFoodColor();
+                foodSprite.setData('color', color);
+            }
+
+            const textureKey = this.getFoodTextureKey(color);
+            if (foodSprite.texture.key !== textureKey) {
+                foodSprite.setTexture(textureKey);
+            }
+            foodSprite.clearTint();
+        }
+
+        this.startFoodIdleTweens(foodSprite, isSpecial);
+    }
+
+    private startFoodIdleTweens(foodSprite: Phaser.GameObjects.Image, isSpecial: boolean): void {
+        this.stopFoodTweens(foodSprite);
+        foodSprite.setAlpha(1);
+        foodSprite.setScale(1);
+
+        const scaleTween = this.tweens.add({
+            targets: foodSprite,
+            scale: isSpecial ? { from: 1, to: 1.35 } : { from: 0.85, to: 1.15 },
+            duration: isSpecial ? 800 : 900,
+            yoyo: true,
+            repeat: -1,
+            ease: 'Sine.easeInOut',
+            delay: Phaser.Math.Between(0, 250)
+        });
+        foodSprite.setData('normalTween', scaleTween);
+
+        const flashTween = this.tweens.add({
+            targets: foodSprite,
+            alpha: { from: 1, to: isSpecial ? 0.4 : 0.6 },
+            duration: 300,
+            yoyo: true,
+            repeat: -1,
+            ease: 'Sine.easeInOut',
+            delay: Phaser.Math.Between(0, 200)
+        });
+        foodSprite.setData('flashTween', flashTween);
+
+        if (isSpecial) {
+            const rotationTween = this.tweens.add({
+                targets: foodSprite,
+                angle: 360,
+                duration: 3000,
+                repeat: -1,
+                ease: 'Linear'
+            });
+            foodSprite.setData('rotationTween', rotationTween);
+        } else {
+            foodSprite.setAngle(0);
+            foodSprite.setData('rotationTween', null);
+        }
+    }
+
+    private stopFoodTweens(foodSprite: Phaser.GameObjects.Image): void {
+        const normalTween = foodSprite.getData('normalTween') as Phaser.Tweens.Tween | null;
+        if (normalTween) {
+            normalTween.stop();
+            this.tweens.remove(normalTween);
+        }
+
+        const flashTween = foodSprite.getData('flashTween') as Phaser.Tweens.Tween | null;
+        if (flashTween) {
+            flashTween.stop();
+            this.tweens.remove(flashTween);
+        }
+
+        const rotationTween = foodSprite.getData('rotationTween') as Phaser.Tweens.Tween | null;
+        if (rotationTween) {
+            rotationTween.stop();
+            this.tweens.remove(rotationTween);
+        }
+
+        foodSprite.setData('normalTween', null);
+        foodSprite.setData('flashTween', null);
+        foodSprite.setData('rotationTween', null);
     }
     
     private createFoodSprite(id: string, x: number, y: number, value: number): Phaser.GameObjects.Image {
@@ -1119,7 +1856,7 @@ export class GameScene extends Scene {
         foodSprite.setDepth(5);
         
         // Store the food value for reference
-        foodSprite.setData('value', value);
+        this.applyFoodAppearance(foodSprite, value, value === 1);
         
         // Add a glow effect for special food
         if (value > 1) {
@@ -1143,26 +1880,7 @@ export class GameScene extends Scene {
                 repeat: -1,
                 ease: 'Sine.easeInOut'
             });
-            
-            // Add rotation animation to special food
-            this.tweens.add({
-                targets: foodSprite,
-                angle: 360,
-                duration: 3000,
-                repeat: -1,
-                ease: 'Linear'
-            });
         }
-        
-        // Add a scale animation for visual appeal
-        this.tweens.add({
-            targets: foodSprite,
-            scale: { from: 0.8, to: 1.2 },
-            duration: 1000,
-            yoyo: true,
-            repeat: -1,
-            ease: 'Sine.easeInOut'
-        });
         
         return foodSprite;
     }
@@ -1173,97 +1891,119 @@ export class GameScene extends Scene {
         const player = this.gameState.players.get(this.playerId);
         if (player) {
             this.scoreText.setText(`Score: ${player.score}`);
+            if (this.roomType === 'vip') {
+                const creditValue = typeof player.credit === 'number'
+                    ? player.credit
+                    : this.vipCredit;
+                this.updateVipCreditDisplay(creditValue);
+            }
         }
+    }
+
+    private updateVipCreditDisplay(credit: number): void {
+        this.vipCredit = credit;
+        if (this.vipCreditText) {
+            this.vipCreditText.setText(`Credit: ${this.formatCredit(credit)}`);
+        }
+    }
+
+    private normalizeVipConfig(raw: any): VipRoomConfig {
+        return {
+            entryFee: this.toNumber(raw?.entryFee ?? this.vipConfig?.entryFee),
+            rewardRatePlayer: this.toNumber(raw?.rewardRatePlayer ?? this.vipConfig?.rewardRatePlayer),
+            rewardRateTreasury: this.toNumber(raw?.rewardRateTreasury ?? this.vipConfig?.rewardRateTreasury),
+            respawnCost: this.toNumber(raw?.respawnCost ?? this.vipConfig?.respawnCost),
+            maxClients: Number.isFinite(raw?.maxClients) ? raw.maxClients : this.vipConfig?.maxClients ?? 20,
+            tickRate: Number.isFinite(raw?.tickRate) ? raw.tickRate : this.vipConfig?.tickRate ?? 60,
+            metadata: raw?.metadata ?? this.vipConfig?.metadata ?? {},
+        };
+    }
+
+    private handleVipReward(message: any): void {
+        if (!message) {
+            return;
+        }
+
+        const rewardAmount = this.formatCredit(this.toNumber(message.rewardAmount));
+
+        if (message.killerId === this.playerId) {
+            this.showVipNotification(`+${rewardAmount} credit reward`, 0x66ff99);
+        } else if (message.victimId === this.playerId) {
+            this.showVipNotification(`-${rewardAmount} credit penalty`, 0xff6666);
+        }
+    }
+
+    private showVipNotification(text: string, tint: number = 0xffd700): void {
+        if (!text) {
+            return;
+        }
+
+        const notification = this.add.text(
+            this.cameras.main.centerX,
+            70,
+            text,
+            {
+                fontFamily: 'Arial',
+                fontSize: '20px',
+                fontStyle: 'bold',
+                color: this.toHexColor(tint),
+                stroke: '#000000',
+                strokeThickness: 3,
+            },
+        )
+            .setOrigin(0.5)
+            .setScrollFactor(0)
+            .setDepth(250);
+
+        this.tweens.add({
+            targets: notification,
+            alpha: 0,
+            duration: 400,
+            delay: 1600,
+            onComplete: () => notification.destroy(),
+        });
+    }
+
+    private formatCredit(value: number): string {
+        if (!Number.isFinite(value)) {
+            return '0';
+        }
+
+        if (value === 0) {
+            return '0';
+        }
+
+        if (value >= 1) {
+            return value.toFixed(2).replace(/\.?0+$/, '');
+        }
+
+        return value.toFixed(3).replace(/\.?0+$/, '');
+    }
+
+    private toNumber(value: unknown): number {
+        if (typeof value === 'number') {
+            return Number.isFinite(value) ? value : 0;
+        }
+        if (typeof value === 'string') {
+            const parsed = parseFloat(value);
+            return Number.isFinite(parsed) ? parsed : 0;
+        }
+        return 0;
+    }
+
+    private toHexColor(value: number): string {
+        const color = Phaser.Display.Color.IntegerToColor(value);
+        return `#${color.color.toString(16).padStart(6, '0')}`;
     }
     
     private updateLeaderboard() {
-        if (!this.room || !this.room.state || !this.room.state.players) return;
-        
-        // Clear existing leaderboard entries
-        if (this.leaderboardPanel) {
-            this.leaderboardPanel.removeAll(true);
-        } else {
-            // Create leaderboard panel if it doesn't exist
-            this.leaderboardPanel = this.add.container(this.cameras.main.width - 220, 10);
-            this.leaderboardPanel.setScrollFactor(0);
-            this.leaderboardPanel.setDepth(100);
-        }
-        
-        // Add background with gradient and rounded corners
-        const bgWidth = 220;
-        const bgHeight = 300;
-        const bg = this.add.graphics();
-        bg.fillGradientStyle(
-            0x000033, 0x000033,  // Dark blue at top
-            0x000022, 0x000022,  // Darker blue at bottom
-            1, 1, 1, 1
-        );
-        bg.fillRoundedRect(-bgWidth/2, 0, bgWidth, bgHeight, 10);
-        bg.lineStyle(2, 0x3333ff, 0.8);
-        bg.strokeRoundedRect(-bgWidth/2, 0, bgWidth, bgHeight, 10);
-        this.leaderboardPanel.add(bg);
-        
-        // Add title with icon
-        const titleBg = this.add.graphics();
-        titleBg.fillStyle(0x3333ff, 0.8);
-        titleBg.fillRoundedRect(-bgWidth/2, 0, bgWidth, 40, { tl: 10, tr: 10, bl: 0, br: 0 });
-        this.leaderboardPanel.add(titleBg);
-        
-        const title = this.add.text(0, 20, 'LEADERBOARD', { 
-            fontFamily: 'Arial', 
-            fontSize: '20px', 
-            fontStyle: 'bold',
-            color: '#ffffff',
-            stroke: '#000000',
-            strokeThickness: 2
-        }).setOrigin(0.5, 0.5);
-        
-        this.leaderboardPanel.add(title);
-        
-        // Add column headers
-        const headerY = 50;
-        const rankHeader = this.add.text(-bgWidth/2 + 20, headerY, 'RANK', { 
-            fontFamily: 'Arial', 
-            fontSize: '12px',
-            color: '#aaaaff',
-            fontStyle: 'bold'
-        });
-        
-        const nameHeader = this.add.text(-bgWidth/2 + 60, headerY, 'NAME', { 
-            fontFamily: 'Arial', 
-            fontSize: '12px',
-            color: '#aaaaff',
-            fontStyle: 'bold'
-        });
-        
-        const scoreHeader = this.add.text(-bgWidth/2 + 140, headerY, 'SCORE', { 
-            fontFamily: 'Arial', 
-            fontSize: '12px',
-            color: '#aaaaff',
-            fontStyle: 'bold'
-        });
-        
-        const killsHeader = this.add.text(-bgWidth/2 + 190, headerY, 'KILLS', { 
-            fontFamily: 'Arial', 
-            fontSize: '12px',
-            color: '#aaaaff',
-            fontStyle: 'bold'
-        });
-        
-        this.leaderboardPanel.add(rankHeader);
-        this.leaderboardPanel.add(nameHeader);
-        this.leaderboardPanel.add(scoreHeader);
-        this.leaderboardPanel.add(killsHeader);
-        
-        // Add separator line
-        const separator = this.add.graphics();
-        separator.lineStyle(1, 0x3333ff, 0.5);
-        separator.lineBetween(-bgWidth/2 + 10, headerY + 15, bgWidth/2 - 10, headerY + 15);
-        this.leaderboardPanel.add(separator);
+        const room = this.room;
+        const playersMap = room?.state?.players;
+        if (!room || !playersMap) return;
         
         // Get players and sort by score
         const players: any[] = [];
-        this.room.state.players.forEach((player: Player, sessionId: string) => {
+        playersMap.forEach((player: Player, sessionId: string) => {
             players.push({
                 id: sessionId,
                 name: player.name,
@@ -1275,82 +2015,92 @@ export class GameScene extends Scene {
         
         players.sort((a, b) => b.score - a.score);
         
-        // Add player entries
-        const topPlayers = players.slice(0, 10); // Show top 10 players
-        topPlayers.forEach((player, index) => {
-            const isCurrentPlayer = player.id === this.playerId;
-            const rowY = 75 + (index * 22);
+        // Update top 10 player entries (reuse cached objects)
+        const topPlayers = players.slice(0, 10);
+        const bgWidth = 240;
+        
+        // Update each cached entry
+        for (let i = 0; i < 10; i++) {
+            const entry = this.leaderboardEntries.get(i);
+            if (!entry) continue;
             
-            // Add row background for current player
+            if (i < topPlayers.length) {
+                // Show and update this entry
+                const player = topPlayers[i];
+            const isCurrentPlayer = player.id === this.playerId;
+                const rowY = 75 + (i * 22);
+            
+                // Update row background for current player
+                if (entry.rowBg) {
             if (isCurrentPlayer) {
-                const rowBg = this.add.graphics();
-                rowBg.fillStyle(0x3333ff, 0.3);
-                rowBg.fillRoundedRect(-bgWidth/2 + 10, rowY - 10, bgWidth - 20, 20, 5);
-                this.leaderboardPanel.add(rowBg);
+                        entry.rowBg.clear();
+                        entry.rowBg.fillStyle(0x1a5555, 0.5);
+                        entry.rowBg.fillRoundedRect(-bgWidth/2 + 10, rowY - 10, bgWidth - 20, 20, 5);
+                        entry.rowBg.setVisible(true);
+                    } else {
+                        entry.rowBg.setVisible(false);
+                    }
             }
             
-            // Rank with medal for top 3
-            let rankText = `${index + 1}`;
+                // Update rank text and color
+                let rankText = `${i + 1}`;
             let rankColor = '#ffffff';
             
-            if (index === 0) {
+                if (i === 0) {
                 rankText = '🥇';
-                rankColor = '#ffd700'; // Gold
-            } else if (index === 1) {
+                    rankColor = '#ffd700';
+                } else if (i === 1) {
                 rankText = '🥈';
-                rankColor = '#c0c0c0'; // Silver
-            } else if (index === 2) {
+                    rankColor = '#c0c0c0';
+                } else if (i === 2) {
                 rankText = '🥉';
-                rankColor = '#cd7f32'; // Bronze
-            }
+                    rankColor = '#cd7f32';
+                }
+                
+                entry.rankText.setText(rankText);
+                entry.rankText.setColor(rankColor);
+                entry.rankText.setStyle({ fontStyle: isCurrentPlayer ? 'bold' : 'normal' });
+                entry.rankText.setVisible(true);
             
-            const rank = this.add.text(-bgWidth/2 + 20, rowY, rankText, { 
-                fontFamily: 'Arial', 
-                fontSize: '14px',
-                color: rankColor,
-                fontStyle: isCurrentPlayer ? 'bold' : 'normal'
-            }).setOrigin(0, 0.5);
-            
-            // Player name with color indicator
+                // Update color circle
+                entry.colorCircle.clear();
+                entry.colorCircle.fillStyle(parseInt(player.color.replace('#', '0x')), 1);
+                entry.colorCircle.fillCircle(-bgWidth/2 + 55, rowY, 4);
+                entry.colorCircle.setVisible(true);
+                
+                // Update name text
             const nameColor = isCurrentPlayer ? '#ffff00' : '#ffffff';
             const nameText = player.name.length > 10 ? player.name.substr(0, 8) + '..' : player.name;
+                entry.nameText.setText(nameText);
+                entry.nameText.setColor(nameColor);
+                entry.nameText.setStyle({ fontStyle: isCurrentPlayer ? 'bold' : 'normal' });
+                entry.nameText.setVisible(true);
             
-            // Color indicator circle
-            const colorCircle = this.add.graphics();
-            colorCircle.fillStyle(parseInt(player.color.replace('#', '0x')), 1);
-            colorCircle.fillCircle(-bgWidth/2 + 55, rowY, 4);
+                // Update score text
+                entry.scoreText.setText(`${player.score}`);
+                entry.scoreText.setColor(nameColor);
+                entry.scoreText.setStyle({ fontStyle: isCurrentPlayer ? 'bold' : 'normal' });
+                entry.scoreText.setVisible(true);
             
-            const name = this.add.text(-bgWidth/2 + 65, rowY, nameText, { 
-                fontFamily: 'Arial', 
-                fontSize: '14px',
-                color: nameColor,
-                fontStyle: isCurrentPlayer ? 'bold' : 'normal'
-            }).setOrigin(0, 0.5);
-            
-            // Score
-            const score = this.add.text(-bgWidth/2 + 140, rowY, `${player.score}`, { 
-                fontFamily: 'Arial', 
-                fontSize: '14px',
-                color: nameColor,
-                fontStyle: isCurrentPlayer ? 'bold' : 'normal'
-            }).setOrigin(0, 0.5);
-            
-            // Kills with skull icon
-            const kills = this.add.text(-bgWidth/2 + 190, rowY, `${player.kills}`, { 
-                fontFamily: 'Arial', 
-                fontSize: '14px',
-                color: nameColor,
-                fontStyle: isCurrentPlayer ? 'bold' : 'normal'
-            }).setOrigin(0, 0.5);
-            
-            this.leaderboardPanel.add(rank);
-            this.leaderboardPanel.add(colorCircle);
-            this.leaderboardPanel.add(name);
-            this.leaderboardPanel.add(score);
-            this.leaderboardPanel.add(kills);
-        });
+                // Update kills text
+                entry.killsText.setText(`${player.kills}`);
+                entry.killsText.setColor(nameColor);
+                entry.killsText.setStyle({ fontStyle: isCurrentPlayer ? 'bold' : 'normal' });
+                entry.killsText.setVisible(true);
+            } else {
+                // Hide unused entries
+                entry.rankText.setVisible(false);
+                entry.colorCircle.setVisible(false);
+                entry.nameText.setVisible(false);
+                entry.scoreText.setVisible(false);
+                entry.killsText.setVisible(false);
+                if (entry.rowBg) {
+                    entry.rowBg.setVisible(false);
+                }
+            }
+        }
         
-        // Update player's rank
+        // Update player's rank in stats panel
         const currentPlayerIndex = players.findIndex(p => p.id === this.playerId);
         if (currentPlayerIndex !== -1) {
             if (this.playerRankText) {
@@ -1539,7 +2289,8 @@ export class GameScene extends Scene {
         }
     }
     
-    shutdown() {
+    // Clean up method called when scene is destroyed
+    cleanUp() {
         // Stop background music when leaving the scene
         if (this.backgroundMusic) {
             this.backgroundMusic.stop();
@@ -1549,9 +2300,54 @@ export class GameScene extends Scene {
         if (this.room) {
             this.room.removeAllListeners();
         }
-        
-        // Call the parent shutdown method
-        super.shutdown();
+
+        if (this.headAttractionAura) {
+            this.headAttractionAura.destroy();
+            this.headAttractionAura = undefined;
+        }
+    }
+    
+    private updateHeadAttractionAura(x: number, y: number) {
+        if (!this.headAttractionAura) {
+            this.headAttractionAura = this.add.graphics();
+            this.headAttractionAura.setDepth(18);
+        }
+
+        const aura = this.headAttractionAura;
+        aura.setVisible(true);
+        aura.setPosition(x, y);
+        aura.clear();
+        aura.setBlendMode(Phaser.BlendModes.MULTIPLY);
+        const steps = 5;
+        const baseOpacity = 0.06;
+        for (let index = 0; index < steps; index += 1) {
+            const t = index / (steps - 1);
+            const opacityDecay = (steps - index - 1);
+            const opacity = baseOpacity * Math.max(opacityDecay, 0) / (steps - 1);
+            const radius = this.headAuraRadius * (0.4 + 0.6 * t);
+            aura.fillStyle(0x000000, opacity);
+            aura.fillCircle(0, 0, radius);
+        }
+    }
+
+    private resetFoodAttractionVisual(foodSprite: Phaser.GameObjects.Image) {
+        const currentValue = (foodSprite.getData('value') as number) ?? 1;
+        if (foodSprite.data && foodSprite.data.get('isAttracting')) {
+            foodSprite.setData('isAttracting', false);
+        }
+
+        const attractTween = foodSprite.getData('attractTween') as Phaser.Tweens.Tween | null;
+        if (attractTween) {
+            attractTween.stop();
+            this.tweens.remove(attractTween);
+            foodSprite.setData('attractTween', null);
+        }
+
+        this.stopFoodTweens(foodSprite);
+        foodSprite.setAlpha(1);
+        foodSprite.setScale(1);
+
+        this.startFoodIdleTweens(foodSprite, currentValue > 1);
     }
     
     // Update the attractFoodInFront method to handle glow cleanup when food is eaten
@@ -1565,115 +2361,124 @@ export class GameScene extends Scene {
         const angleRad = Phaser.Math.DegToRad(angleDeg);
         
         // Define the attraction parameters
-        const attractionDistance = 200; // Tăng khoảng cách hút lên
+        const attractionDistance = 153; // Phạm vi hút mồi phía trước (giảm 15%)
         const attractionConeAngle = Math.PI / 2.5; // Mở rộng góc hút (khoảng 72 độ)
-        const attractionStrength = 5; // Tăng lực hút lên đáng kể
-        const eatDistance = 30; // Khoảng cách để tự động ăn thức ăn
+        const attractionStrength = 5; // Lực hút cơ bản
+        const eatDistance = 45; // Khoảng cách để tự động ăn thức ăn
+        const headAuraRadius = this.headAuraRadius;
+        
+        // 🔥 PERFORMANCE: Pre-calculate squared distance to avoid expensive sqrt
+        const maxDistanceSquared = attractionDistance * attractionDistance;
+        const headAuraRadiusSquared = headAuraRadius * headAuraRadius;
         
         // Check each food item
         this.foods.forEach((foodSprite, foodId) => {
-            // Calculate distance and angle to food
             const dx = foodSprite.x - headX;
             const dy = foodSprite.y - headY;
-            const distance = Math.sqrt(dx * dx + dy * dy);
+            const distanceSquared = dx * dx + dy * dy;
+            const withinAura = distanceSquared <= headAuraRadiusSquared;
             
-            // Skip if too far away
-            if (distance > attractionDistance) return;
+            if (!withinAura && distanceSquared > maxDistanceSquared) {
+                this.resetFoodAttractionVisual(foodSprite);
+                return;
+            }
             
-            // Calculate angle to food
+            const distance = Math.sqrt(distanceSquared);
             const foodAngle = Math.atan2(dy, dx);
             
-            // Calculate angle difference (accounting for wrapping)
             let angleDiff = Math.abs(foodAngle - angleRad);
             if (angleDiff > Math.PI) {
                 angleDiff = 2 * Math.PI - angleDiff;
             }
             
-            // Check if food is within the attraction cone
-            if (angleDiff <= attractionConeAngle / 2) {
-                // Calculate attraction force (stronger when closer and more aligned)
-                const alignmentFactor = 1 - (angleDiff / (attractionConeAngle / 2));
-                const distanceFactor = 1 - (distance / attractionDistance);
-                const attractionForce = attractionStrength * alignmentFactor * distanceFactor;
-                
-                // Calculate movement vector toward the snake head
-                const moveX = (headX - foodSprite.x) * attractionForce * 0.1; // Tăng hệ số lên gấp đôi
-                const moveY = (headY - foodSprite.y) * attractionForce * 0.1; // Tăng hệ số lên gấp đôi
-                
-                // Apply movement (only visually on the client side)
+            const withinCone = angleDiff <= attractionConeAngle / 2;
+            if (!withinAura && !withinCone) {
+                this.resetFoodAttractionVisual(foodSprite);
+                return;
+            }
+
+            const alignmentFactor = withinAura ? 1 : 1 - (angleDiff / (attractionConeAngle / 2));
+            const targetRange = withinAura ? headAuraRadius : attractionDistance;
+            const distanceFactor = Phaser.Math.Clamp(1 - (distance / targetRange), 0, 1);
+            const attractionForce = attractionStrength * Phaser.Math.Clamp(alignmentFactor, 0, 1) * distanceFactor;
+
+            if (attractionForce <= 0) {
+                this.resetFoodAttractionVisual(foodSprite);
+                return;
+            }
+            
+            const moveMultiplier = withinAura ? 0.15 : 0.1;
+            const moveX = (headX - foodSprite.x) * attractionForce * moveMultiplier;
+            const moveY = (headY - foodSprite.y) * attractionForce * moveMultiplier;
+            
                 foodSprite.x += moveX;
                 foodSprite.y += moveY;
                 
-                // Check if food is close enough to be eaten
                 const newDistance = Phaser.Math.Distance.Between(headX, headY, foodSprite.x, foodSprite.y);
                 if (newDistance < eatDistance) {
-                    // Get and destroy glow if it exists before hiding the food
+                const attractTween = foodSprite.getData('attractTween') as Phaser.Tweens.Tween | null;
+                if (attractTween) {
+                    attractTween.stop();
+                    this.tweens.remove(attractTween);
+                    foodSprite.setData('attractTween', null);
+                }
+
+                this.stopFoodTweens(foodSprite);
+                
                     const glow = foodSprite.getData('glow');
                     if (glow) {
+                    this.tweens.killTweensOf(glow);
                         glow.destroy();
                         foodSprite.setData('glow', null);
                     }
                     
-                    // Visually "eat" the food immediately
+                foodSprite.setData('isAttracting', false);
                     foodSprite.setVisible(false);
                     foodSprite.setScale(0);
                     
-                    // Play eat sound
                     this.eatSound.play({ volume: 0.5 });
-                    
-                    // Add a visual effect at the position
                     this.addEatEffect(foodSprite.x, foodSprite.y, foodSprite.getData('value') || 1);
                     
-                    // Send message to server that food was eaten, including current positions
                     console.log(`Sending eatFood message for food ${foodId}, distance: ${newDistance}`);
-                    this.room.send('eatFood', { 
-                        foodId: foodId,
-                        headX: headX,
-                        headY: headY,
-                        foodX: foodSprite.x,
-                        foodY: foodSprite.y
-                    });
+                const roomRef = this.room;
+                if (roomRef && !this.isQuitting) {
+                    roomRef.send('eatFood', { 
+                        foodId,
+                        headX,
+                        headY,
+                            foodX: foodSprite.x,
+                            foodY: foodSprite.y
+                        });
+                    }
+                
+                return;
                 }
                 
-                // Add a subtle visual effect to show attraction
                 if (!foodSprite.data || !foodSprite.data.get('isAttracting')) {
                     foodSprite.setData('isAttracting', true);
                     
-                    // Add a more noticeable pulsing effect
-                    this.tweens.add({
+                const previousAttractTween = foodSprite.getData('attractTween') as Phaser.Tweens.Tween | null;
+                if (previousAttractTween) {
+                    previousAttractTween.stop();
+                    this.tweens.remove(previousAttractTween);
+                }
+
+                this.stopFoodTweens(foodSprite);
+                
+                const attractTween = this.tweens.add({
                         targets: foodSprite,
-                        alpha: { from: 1, to: 0.7 },
-                        scale: { from: 1, to: 1.5 }, // Tăng hiệu ứng phóng to
-                        duration: 200, // Giảm thời gian để hiệu ứng nhanh hơn
+                    alpha: { from: 1, to: 0.7 },
+                    scale: { from: 1, to: 1.5 },
+                    duration: 200,
                         yoyo: true,
                         repeat: -1,
                         ease: 'Sine.easeInOut'
                     });
-                }
-            } else {
-                // Reset visual effect if food is no longer being attracted
-                if (foodSprite.data && foodSprite.data.get('isAttracting')) {
-                    foodSprite.setData('isAttracting', false);
-                    
-                    // Stop any existing tweens
-                    this.tweens.killTweensOf(foodSprite);
-                    
-                    // Reset to normal appearance
-                    foodSprite.setAlpha(1);
-                    foodSprite.setScale(1);
-                    
-                    // Restart the normal scale animation
-                    this.tweens.add({
-                        targets: foodSprite,
-                        scale: { from: 0.8, to: 1.2 },
-                        duration: 1000,
-                        yoyo: true,
-                        repeat: -1,
-                        ease: 'Sine.easeInOut'
-                    });
-                }
+                
+                foodSprite.setData('attractTween', attractTween);
             }
         });
+
     }
     
     // Update the addEatEffect method to show different values for special food
@@ -1741,7 +2546,13 @@ export class GameScene extends Scene {
         // ... existing code ...
         
         // When the player's snake changes length, update the segments
-        this.room.state.players.onAdd = (player: any, key: string) => {
+        const room = this.room;
+        const players = room?.state?.players;
+        if (!room || !players) {
+            return;
+        }
+
+        players.onAdd = (player: any, key: string) => {
             console.log(`Player added: ${key}`);
             
             // Listen for changes to the player's score to update segment count
@@ -1929,10 +2740,12 @@ export class GameScene extends Scene {
     
     // Update the getPlayerName helper method to handle undefined cases
     private getPlayerName(sessionId: string): string | null {
-        if (!this.room || !this.room.state || !this.room.state.players) {
+        const room = this.room;
+        const players = room?.state?.players;
+        if (!room || !players) {
             return null;
         }
-        const player = this.room.state.players.get(sessionId);
+        const player = players.get(sessionId);
         return player && player.name ? player.name : null;
     }
     
@@ -1955,9 +2768,166 @@ export class GameScene extends Scene {
         console.log('Player is invulnerable until:', this.invulnerableUntil);
         
         // Send respawn message to server
-        if (this.room) {
-            this.room.send('respawn');
+        const room = this.room;
+        if (room && !this.isQuitting) {
+            room.send('respawn');
             console.log('Sent respawn message to server');
         }
+    }
+
+    private async leaveRoomSafely(): Promise<void> {
+        const room = this.room;
+        if (!room) {
+            return;
+        }
+
+        this.room = null;
+        try {
+            await room.leave(true);
+            room.removeAllListeners();
+        } catch (error) {
+            const message =
+                error instanceof Error ? error.message : typeof error === 'string' ? error : String(error);
+
+            if (message?.includes('WebSocket is already in CLOSING or CLOSED state')) {
+                console.warn('Room leave requested while socket closing. Treating as already disconnected.');
+                room.removeAllListeners();
+                return;
+            }
+
+            this.room = room;
+            throw error;
+        }
+    }
+    
+    private createQuitButton(x: number, y: number) {
+        const btnWidth = 120;
+        const btnHeight = 48;
+        const cornerRadius = 12;
+        const shadowOffset = 6;
+        const idleAlpha = 0.35;
+        const hoverAlpha = 1;
+
+        const buttonContainer = this.add.container(x, y).setDepth(1000).setScrollFactor(0);
+        buttonContainer.setSize(btnWidth, btnHeight);
+
+        const interactiveConfig: Phaser.Types.Input.InputConfiguration = {
+            hitArea: new Phaser.Geom.Rectangle(0, 0, btnWidth, btnHeight),
+            hitAreaCallback: Phaser.Geom.Rectangle.Contains,
+            useHandCursor: true
+        };
+        buttonContainer.setInteractive(interactiveConfig);
+
+        const shadow = this.add.graphics();
+        const buttonBg = this.add.graphics();
+
+        const drawButton = (state: 'default' | 'hover' | 'active' | 'disabled') => {
+            const stateStyles: Record<typeof state, { fill: number; fillAlpha: number; stroke: number; strokeAlpha: number; shadowAlpha: number; shadowOffsetY: number; }> = {
+                default: { fill: 0xff5a5a, fillAlpha: 0.92, stroke: 0xffffff, strokeAlpha: 0.85, shadowAlpha: 0.35, shadowOffsetY: shadowOffset },
+                hover: { fill: 0xff6c6c, fillAlpha: 0.95, stroke: 0x0ec3c9, strokeAlpha: 0.95, shadowAlpha: 0.45, shadowOffsetY: shadowOffset + 1 },
+                active: { fill: 0xff4141, fillAlpha: 0.98, stroke: 0x0ec3c9, strokeAlpha: 0.85, shadowAlpha: 0.3, shadowOffsetY: shadowOffset - 1 },
+                disabled: { fill: 0xb35a5a, fillAlpha: 0.8, stroke: 0xffffff, strokeAlpha: 0.4, shadowAlpha: 0.2, shadowOffsetY: shadowOffset }
+            };
+
+            const style = stateStyles[state];
+
+            shadow.clear();
+            shadow.fillStyle(0x000000, style.shadowAlpha);
+            shadow.fillRoundedRect(style.shadowOffsetY, style.shadowOffsetY, btnWidth, btnHeight, cornerRadius);
+
+            buttonBg.clear();
+            buttonBg.lineStyle(2, style.stroke, style.strokeAlpha);
+            buttonBg.fillStyle(style.fill, style.fillAlpha);
+            buttonBg.fillRoundedRect(0, 0, btnWidth, btnHeight, cornerRadius);
+            buttonBg.strokeRoundedRect(0, 0, btnWidth, btnHeight, cornerRadius);
+        };
+
+        drawButton('default');
+        buttonContainer.alpha = idleAlpha;
+
+        const buttonText = this.add.text(btnWidth / 2, btnHeight / 2, '⏻ Quit', {
+            fontFamily: 'Arial',
+            fontSize: '20px',
+            color: '#ffffff',
+            fontStyle: 'bold'
+        })
+            .setOrigin(0.5, 0.5);
+
+        buttonContainer.add([shadow, buttonBg, buttonText]);
+
+        buttonContainer.on('pointerover', () => {
+            drawButton('hover');
+            this.tweens.add({
+                targets: buttonContainer,
+                scaleX: 1.05,
+                scaleY: 1.05,
+                alpha: hoverAlpha,
+                duration: 180,
+                ease: 'Back.easeOut'
+            });
+        });
+        
+        buttonContainer.on('pointerout', () => {
+            drawButton('default');
+            this.tweens.add({
+                targets: buttonContainer,
+                scaleX: 1,
+                scaleY: 1,
+                alpha: idleAlpha,
+                duration: 180,
+                ease: 'Back.easeIn'
+            });
+        });
+        
+        buttonContainer.on('pointerdown', () => {
+            drawButton('active');
+            buttonContainer.alpha = hoverAlpha;
+            this.handleQuitClick(buttonContainer, buttonText, drawButton, interactiveConfig);
+        });
+    }
+    
+    private handleQuitClick(
+        buttonContainer: Phaser.GameObjects.Container,
+        buttonText: Phaser.GameObjects.Text,
+        drawButton: (state: 'default' | 'hover' | 'active' | 'disabled') => void,
+        interactiveConfig: Phaser.Types.Input.InputConfiguration
+    ) {
+        if (this.isQuitting) {
+            return;
+        }
+
+        buttonContainer.disableInteractive();
+        drawButton('disabled');
+        buttonText.disableInteractive();
+
+        this.tweens.add({
+            targets: buttonContainer,
+            alpha: 0.85,
+            duration: 120,
+            yoyo: true,
+            onComplete: async () => {
+                if (this.isQuitting) {
+                    return;
+                }
+
+                try {
+                    this.isQuitting = true;
+                    buttonText.setText('Leaving...');
+                    await this.leaveRoomSafely();
+                    console.log('Left the game room');
+                    
+                    // Emit event to return to React menu
+                    EventBus.emit('game-exit');
+                } catch (error) {
+                    console.error('Error leaving room:', error);
+                    this.isQuitting = false;
+                    buttonText.setText('Retry?');
+                    buttonContainer.setInteractive(interactiveConfig);
+                    drawButton('default');
+                    buttonText.setInteractive({ useHandCursor: true });
+                    buttonContainer.alpha = 1;
+                }
+            }
+        });
     }
 } 
